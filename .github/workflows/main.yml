@@ -60,8 +60,8 @@ jobs:
           INDIAN_PROXY: ${{ secrets.INDIAN_PROXY }}
           MAX_LOOP_MINUTES: "75"
           RETRY_SLEEP_SECONDS: "30"
-          MAX_TCP_MS: "1700"
-          MAX_GETURL_MS: "1700"
+          MAX_TCP_MS: "3000"
+          MAX_GETURL_MS: "3000"
         run: |
           python -u -c '
           import asyncio, ipaddress, os, re, time
