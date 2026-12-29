@@ -44,11 +44,11 @@ jobs:
           JIO_FOLDER_B64: ${{ secrets.BPK }}
         run: |
           python -u -c '
-          import base64, io, os, tarfile
+          import base64, io, os, zipfile
           raw = os.environ["JIO_FOLDER_B64"].strip().encode("utf-8")
           data = base64.b64decode(raw)
-          with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-              tf.extractall(".")
+          with zipfile.ZipFile(io.BytesIO(data)) as zf:
+              zf.extractall(".")
           print("Extracted:", os.listdir("."))
           '
 
@@ -92,8 +92,236 @@ jobs:
           if cached_proxy and try_jio_with_proxy(cached_proxy, "cache-first"):
               raise SystemExit(0)
 
-          # ... (proxy scan logic — tuhade workflow ton same) ...
+          IN_PRIORITY_SOURCES = [
+              "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=ipport&format=text&country=in",
+              "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=6000&country=IN&ssl=all&anonymity=all",
+              "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=IN&ssl=all&anonymity=all",
+              "https://api.proxyscrape.com/v3/free-proxy-list/get?request=displayproxies&country=in&protocol=http&proxy_format=ipport&format=text&timeout=6000",
+              "https://proxylist.geonode.com/api/proxy-list?country=IN&protocols=http%2Chttps&limit=500&page=1&sort_by=lastChecked&sort_type=desc",
+              "https://proxylist.geonode.com/api/proxy-list?country=IN&protocols=http%2Chttps&limit=500&page=2&sort_by=lastChecked&sort_type=desc",
+              "https://proxylist.geonode.com/api/proxy-list?country=IN&protocols=http%2Chttps&limit=500&page=3&sort_by=lastChecked&sort_type=desc",
+              "https://www.proxy-list.download/api/v1/get?type=http&country=IN",
+              "https://www.proxy-list.download/api/v1/get?type=https&country=IN",
+              "https://proxy5.net/en/free-proxy/india",
+              "https://raw.githubusercontent.com/proxy-radar-com/free-proxy-list/main/countries/in.txt",
+              "https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/by-country/IN.txt",
+              "https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/countries/IN.txt",
+              "https://raw.githubusercontent.com/xyzs996/free-proxy-health-list/main/proxies/countries/in/data.txt",
+              "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/IN/data.txt",
+          ]
+
+          GLOBAL_BACKUP_SOURCES = [
+              "https://free-proxy-list.net/",
+              "https://www.sslproxies.org/",
+              "https://spys.me/proxy.txt",
+              "https://api.openproxylist.xyz/http.txt",
+              "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/proxylist.txt",
+              "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+              "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+              "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt",
+              "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt",
+          ]
+
+          GEO_HTTP_URL = "http://ip-api.com/json/?fields=status,countryCode,isp"
+          GEO_HTTPS_URL = "https://ipwho.is/"
+          AUTH_PROBE_URL = "https://auth.media.jio.com/tokenservice/apis/v1/refreshtoken?langId=6"
+
+          IP_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\b")
+          HTML_RE = re.compile(r"<td>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</td>\s*<td>\s*(\d{2,5})\s*</td>", re.I)
+
+          def norm_hp(raw: str):
+              m = re.match(r"^(?:https?://)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$", raw.strip())
+              if not m:
+                  return None
+              ip_s, port_s = m.group(1), m.group(2)
+              try:
+                  ip = ipaddress.ip_address(ip_s)
+                  if ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_multicast:
+                      return None
+              except ValueError:
+                  return None
+              port = int(port_s)
+              return (ip_s, port) if 1 <= port <= 65535 else None
+
+          async def fetch_one(session, url, pool):
+              try:
+                  async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=aiohttp.ClientTimeout(total=6)) as r:
+                      if r.status != 200:
+                          return
+                      if "geonode" in url:
+                          data = await r.json(content_type=None)
+                          for row in data.get("data", []):
+                              ip = row.get("ip", "")
+                              port = row.get("port", "")
+                              hp = norm_hp(f"{ip}:{port}")
+                              if hp:
+                                  pool.add(hp)
+                          return
+                      txt = await r.text(errors="ignore")
+                      for ip, port in HTML_RE.findall(txt):
+                          hp = norm_hp(f"{ip}:{port}")
+                          if hp:
+                              pool.add(hp)
+                      for m in IP_PORT_RE.findall(txt):
+                          hp = norm_hp(m)
+                          if hp:
+                              pool.add(hp)
+              except Exception:
+                  pass
+
+          async def tcp_probe(sem, ip, port, alive):
+              async with sem:
+                  t0 = time.perf_counter()
+                  try:
+                      _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=1.3)
+                      writer.close()
+                      try:
+                          await writer.wait_closed()
+                      except Exception:
+                          pass
+                      alive.append(((time.perf_counter() - t0) * 1000.0, ip, port))
+                  except Exception:
+                      pass
+
+          async def check_geo(session, proxy, stats):
+              try:
+                  async with session.get(GEO_HTTP_URL, proxy=proxy, timeout=aiohttp.ClientTimeout(total=5.0)) as gr:
+                      if gr.status == 429:
+                          stats["geo_429"] += 1
+                      elif gr.status == 200:
+                          g = await gr.json(content_type=None)
+                          if g.get("status") == "success":
+                              if g.get("countryCode") == "IN":
+                                  return True, (g.get("isp") or "")[:25]
+                              stats["not_in"] += 1
+                              return False, ""
+                          stats["geo_err"] += 1
+                      else:
+                          stats["geo_err"] += 1
+              except Exception as e:
+                  stats["exc"] += 1
+                  stats["last_exc"] = type(e).__name__
+
+              try:
+                  async with session.get(GEO_HTTPS_URL, proxy=proxy, ssl=False, timeout=aiohttp.ClientTimeout(total=5.0)) as br:
+                      if br.status == 200:
+                          b = await br.json(content_type=None)
+                          if b.get("country_code") == "IN":
+                              return True, "ipwho:IN"
+                          if b.get("country_code"):
+                              stats["not_in"] += 1
+                              return False, ""
+              except Exception:
+                  pass
+              return False, ""
+
+          async def check_https_tunnel(session, proxy, stats):
+              try:
+                  async with session.get(
+                      AUTH_PROBE_URL,
+                      proxy=proxy,
+                      ssl=False,
+                      timeout=aiohttp.ClientTimeout(total=4.0),
+                  ) as r:
+                      if r.status in (407, 426, 502, 503, 504):
+                          stats[f"http_{r.status}"] = stats.get(f"http_{r.status}", 0) + 1
+                          return False
+                      return True
+              except Exception:
+                  stats["tunnel_err"] += 1
+                  return False
+
+          async def verify_probe(session, sem, tcp_ms, ip, port, verified, geo_only, stats):
+              async with sem:
+                  proxy = f"http://{ip}:{port}"
+                  ok, info = await check_geo(session, proxy, stats)
+                  if not ok:
+                      return
+                  stats["geo_ok"] += 1
+                  geo_only.append((tcp_ms, proxy, info or "IN"))
+                  if await check_https_tunnel(session, proxy, stats):
+                      stats["tunnel_ok"] += 1
+                      verified.append((tcp_ms, proxy, info or "IN"))
+
+          async def scan_once(cycle: int):
+              t0 = time.perf_counter()
+              pool = set()
+              conn = aiohttp.TCPConnector(limit=350, ssl=False, ttl_dns_cache=300)
+              async with aiohttp.ClientSession(connector=conn) as session:
+                  await asyncio.gather(*(fetch_one(session, u, pool) for u in IN_PRIORITY_SOURCES))
+                  in_count = len(pool)
+                  if in_count < 250:
+                      await asyncio.gather(*(fetch_one(session, u, pool) for u in GLOBAL_BACKUP_SOURCES))
+                  print(f"[cycle#{cycle}][fetch] {len(pool)} candidates (IN_priority={in_count}) in {time.perf_counter()-t0:.2f}s")
+
+                  alive = []
+                  tsem = asyncio.Semaphore(500)
+                  await asyncio.gather(*(tcp_probe(tsem, ip, port, alive) for ip, port in list(pool)[:5000]))
+                  alive.sort(key=lambda x: x[0])
+                  print(f"[cycle#{cycle}][tcp] {len(alive)} open ports in {time.perf_counter()-t0:.2f}s")
+
+                  verified, geo_only = [], []
+                  stats = {
+                      "geo_ok": 0, "tunnel_ok": 0, "geo_429": 0, "geo_err": 0,
+                      "not_in": 0, "tunnel_err": 0, "exc": 0, "last_exc": "",
+                  }
+                  vsem = asyncio.Semaphore(120)
+
+                  await asyncio.gather(*(verify_probe(session, vsem, ms, ip, port, verified, geo_only, stats) for ms, ip, port in alive[:400]))
+                  print(f"[cycle#{cycle}][verify#1] {len(verified)} IN+tunnel (geo_only={len(geo_only)}) in {time.perf_counter()-t0:.2f}s | stats={stats}")
+
+                  if not verified and len(alive) > 400 and (time.perf_counter() - t0) < 35.0:
+                      await asyncio.gather(*(verify_probe(session, vsem, ms, ip, port, verified, geo_only, stats) for ms, ip, port in alive[400:1200]))
+                      print(f"[cycle#{cycle}][verify#2] {len(verified)} IN+tunnel (geo_only={len(geo_only)}) in {time.perf_counter()-t0:.2f}s | stats={stats}")
+
+              verified.sort(key=lambda x: x[0])
+              geo_only.sort(key=lambda x: x[0])
+              return verified, geo_only
+
+          async def main():
+              max_minutes = float(os.environ.get("MAX_LOOP_MINUTES", "75"))
+              sleep_sec = float(os.environ.get("RETRY_SLEEP_SECONDS", "30"))
+              deadline = time.monotonic() + max_minutes * 60.0
+              cycle = 0
+
+              while time.monotonic() < deadline:
+                  cycle += 1
+                  remaining = max(5.0, deadline - time.monotonic())
+                  budget = min(55.0, remaining)
+                  try:
+                      verified, geo_only = await asyncio.wait_for(scan_once(cycle), timeout=budget)
+                  except asyncio.TimeoutError:
+                      print(f"[cycle#{cycle}] hit {budget:.0f}s budget")
+                      verified, geo_only = [], []
+
+                  Path("verified_in.txt").write_text("\n".join(p for _, p, _ in verified) + ("\n" if verified else ""))
+                  for ms, proxy, info in verified[:20]:
+                      print(f"  [IN+TLS] {proxy} ({int(ms)}ms, {info})")
+
+                  for idx, (ms, proxy, info) in enumerate(verified[:15], 1):
+                      if try_jio_with_proxy(proxy, f"c{cycle}#scan{idx}"):
+                          return
+
+                  if not verified and geo_only:
+                      for idx, (ms, proxy, info) in enumerate(geo_only[:5], 1):
+                          if try_jio_with_proxy(proxy, f"c{cycle}#geo{idx}"):
+                              return
+
+                  wait_for = min(sleep_sec, max(0.0, deadline - time.monotonic()))
+                  if wait_for <= 0:
+                      break
+                  print(f"[cycle#{cycle}] no working IN proxy yet; retrying in {wait_for:.0f}s...")
+                  await asyncio.sleep(wait_for)
+
+              if cached_proxy and cached_file.exists():
+                  cached_file.unlink(missing_ok=True)
+                  print(f"[cache] removed dead proxy {cached_proxy}")
+
+              raise SystemExit(1)
+
+          asyncio.run(main())
           '
+          test -s BPK/playlist.m3u
 
       - name: Update session secret with new refreshToken
         if: success()
@@ -101,17 +329,17 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
           python -u -c '
-          import base64, io, json, tarfile
+          import base64, io, json, zipfile
           from pathlib import Path
 
           s = json.loads(Path("BPK/jio_session.json").read_text())
           print("New refreshToken:", (s.get("refreshToken") or "")[:20] + "...")
           buf = io.BytesIO()
-          with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+          with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
               for fname in ("bpk.py", "jio_session.json", "device.wvd"):
                   p = Path("BPK") / fname
                   if p.exists():
-                      tf.add(p, arcname=f"./BPK/{fname}")
+                      zf.write(p, arcname=f"BPK/{fname}")
           Path("new_b64.txt").write_text(base64.b64encode(buf.getvalue()).decode())
           '
           gh secret set BPK --body "$(cat new_b64.txt)"
@@ -129,5 +357,3 @@ jobs:
             git pull --rebase --autostash origin main
             git push origin main
           fi
-
-        
