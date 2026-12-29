@@ -70,17 +70,63 @@ jobs:
           os.environ["no_proxy"] = os.environ["NO_PROXY"]
 
           def try_jio_with_proxy(proxy: str, label: str) -> bool:
-              print(f"[{label}] Running bpk.py via {proxy}")
+              print(f"[{label}] Testing proxy {proxy} with 1 channel (143)...")
               os.environ["HTTP_PROXY"] = proxy
               os.environ["HTTPS_PROXY"] = proxy
               os.chdir("jiotv_github")
+              # Step 1: 1-channel test — sirf 143 da geturl
+              test_ok = False
+              try:
+                  import json as _json
+                  s = _json.loads(Path("jio_session.json").read_text())
+                  TOKEN = s.get("authToken") or s.get("accessToken") or ""
+                  SUB = str(s.get("subscriberId") or "")
+                  DEV = str(s.get("deviceId") or "")
+                  UNIQ = str(s.get("uniqueId") or "")
+                  import base64 as _b64
+                  try:
+                      b = TOKEN.split(".")[1]; b += "=" * (-len(b) % 4)
+                      p = _json.loads(_b64.urlsafe_b64decode(b).decode())
+                  except Exception:
+                      p = {}
+                  USER = str(p.get("data", {}).get("userId") or "")
+                  import requests as _req
+                  H = {
+                      "appkey": "NzNiMDhlYzQyNjJm", "devicetype": "phone", "os": "android",
+                      "deviceId": DEV, "osVersion": "16", "dm": "Xiaomi 2312BPC51H",
+                      "uniqueId": UNIQ, "usergroup": "tvYR7NSNn7rymo3F", "languageId": "6",
+                      "userId": USER, "crmid": SUB, "isott": "false", "accesstoken": TOKEN,
+                      "subscriberId": SUB, "lbcookie": "1", "versionCode": "431",
+                      "Content-Type": "application/x-www-form-urlencoded",
+                      "User-Agent": "okhttp/4.2.2",
+                      "channel_id": "143",
+                      "sid": "00000000-0000-0000-0000-000000000000",
+                  }
+                  r = _req.post(
+                      "https://jiotvapi.media.jio.com/playback/apis/v1/geturl?langId=6",
+                      headers=H, data="stream_type=Live&channel_id=143", timeout=15,
+                  )
+                  if r.status_code == 200:
+                      j = r.json()
+                      if str(j.get("code")) == "200" and (j.get("mpd") or {}).get("result"):
+                          test_ok = True
+                          print(f"✅ Proxy {proxy} passed 1-channel test (143)")
+                  if not test_ok:
+                      print(f"❌ Proxy {proxy} failed 1-channel test (HTTP {r.status_code})")
+              except Exception as e:
+                  print(f"❌ Proxy {proxy} test exception: {type(e).__name__}")
+              if not test_ok:
+                  os.chdir("..")
+                  return False
+              # Step 2: Full run
+              print(f"[{label}] Full run via {proxy}")
               rc = os.system("python -u bpk.py")
               os.chdir("..")
               if rc == 0 and Path("jiotv_github/playlist.m3u").exists() and Path("jiotv_github/playlist.m3u").stat().st_size > 0:
                   Path("last_working_proxy.txt").write_text(proxy + "\n")
                   print(f"✅ Success with {proxy}")
                   return True
-              print(f"❌ bpk.py failed (exit {rc}) with {proxy}")
+              print(f"❌ Full run failed (exit {rc}) with {proxy}")
               return False
 
           private_proxy = (os.environ.get("INDIAN_PROXY") or "").strip()
@@ -125,7 +171,6 @@ jobs:
           GEO_HTTP_URL = "http://ip-api.com/json/?fields=status,countryCode,isp"
           GEO_HTTPS_URL = "https://ipwho.is/"
           AUTH_PROBE_URL = "https://auth.media.jio.com/tokenservice/apis/v1/refreshtoken?langId=6"
-          PLAYBACK_PROBE_URL = "https://jiotvapi.media.jio.com/playback/apis/v1/geturl?langId=6"
 
           IP_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\b")
           HTML_RE = re.compile(r"<td>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</td>\s*<td>\s*(\d{2,5})\s*</td>", re.I)
@@ -232,34 +277,6 @@ jobs:
                   stats["tunnel_err"] += 1
                   return False
 
-          async def check_jio_playback(session, proxy, stats):
-              try:
-                  async with session.post(
-                      PLAYBACK_PROBE_URL,
-                      proxy=proxy,
-                      ssl=False,
-                      timeout=aiohttp.ClientTimeout(total=6.0),
-                      headers={
-                          "User-Agent": "okhttp/4.2.2",
-                          "Content-Type": "application/x-www-form-urlencoded",
-                          "appkey": "NzNiMDhlYzQyNjJm",
-                          "devicetype": "phone",
-                          "os": "android",
-                          "versionCode": "431",
-                      },
-                      data="stream_type=Live&channel_id=143",
-                  ) as r:
-                      if r.status == 200:
-                          data = await r.json(content_type=None)
-                          if str(data.get("code")) == "200":
-                              stats["jio_ok"] += 1
-                              return True
-                      stats["jio_fail"] += 1
-                      return False
-              except Exception:
-                  stats["jio_exc"] += 1
-                  return False
-
           async def verify_probe(session, sem, tcp_ms, ip, port, verified, geo_only, stats):
               async with sem:
                   proxy = f"http://{ip}:{port}"
@@ -269,9 +286,8 @@ jobs:
                   stats["geo_ok"] += 1
                   geo_only.append((tcp_ms, proxy, info or "IN"))
                   if await check_https_tunnel(session, proxy, stats):
-                      if await check_jio_playback(session, proxy, stats):
-                          stats["tunnel_ok"] += 1
-                          verified.append((tcp_ms, proxy, info or "IN"))
+                      stats["tunnel_ok"] += 1
+                      verified.append((tcp_ms, proxy, info or "IN"))
 
           async def scan_once(cycle: int):
               t0 = time.perf_counter()
@@ -294,7 +310,6 @@ jobs:
                   stats = {
                       "geo_ok": 0, "tunnel_ok": 0, "geo_429": 0, "geo_err": 0,
                       "not_in": 0, "tunnel_err": 0, "exc": 0, "last_exc": "",
-                      "jio_ok": 0, "jio_fail": 0, "jio_exc": 0,
                   }
                   vsem = asyncio.Semaphore(120)
 
