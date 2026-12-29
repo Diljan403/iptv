@@ -60,8 +60,8 @@ jobs:
           INDIAN_PROXY: ${{ secrets.INDIAN_PROXY }}
           MAX_LOOP_MINUTES: "75"
           RETRY_SLEEP_SECONDS: "30"
-          MAX_TCP_MS: "1000"
-          MAX_GETURL_MS: "1000"
+          MAX_TCP_MS: "1700"
+          MAX_GETURL_MS: "1700"
         run: |
           python -u -c '
           import asyncio, ipaddress, os, re, time
@@ -71,9 +71,9 @@ jobs:
           os.environ["NO_PROXY"] = "github.com,raw.githubusercontent.com,objects.githubusercontent.com,localhost,127.0.0.1"
           os.environ["no_proxy"] = os.environ["NO_PROXY"]
 
-          MAX_TCP_MS = float(os.environ.get("MAX_TCP_MS", "1000"))
-          MAX_GETURL_MS = float(os.environ.get("MAX_GETURL_MS", "1000"))
-          TCP_CONNECT_TIMEOUT = 1.5
+          MAX_TCP_MS = float(os.environ.get("MAX_TCP_MS", "1700"))
+          MAX_GETURL_MS = float(os.environ.get("MAX_GETURL_MS", "1700"))
+          TCP_CONNECT_TIMEOUT = 2.0
 
           # Clear cache-first — har run te naya fast proxy scan
           if Path("last_working_proxy.txt").exists():
@@ -116,7 +116,7 @@ jobs:
                   t0 = _time.perf_counter()
                   r = _req.post(
                       "https://jiotvapi.media.jio.com/playback/apis/v1/geturl?langId=6",
-                      headers=H, data="stream_type=Live&channel_id=143", timeout=10,
+                      headers=H, data="stream_type=Live&channel_id=143", timeout=12,
                   )
                   latency_ms = (_time.perf_counter() - t0) * 1000.0
                   mpd_url = ""
@@ -132,7 +132,7 @@ jobs:
                   if test_ok and mpd_url:
                       try:
                           t1 = _time.perf_counter()
-                          rm = _req.get(mpd_url, headers={"User-Agent": "plaYtv/7.1.0 (Linux;Android 16) ExoPlayerLib/2.11.7"}, timeout=10)
+                          rm = _req.get(mpd_url, headers={"User-Agent": "plaYtv/7.1.0 (Linux;Android 16) ExoPlayerLib/2.11.7"}, timeout=12)
                           mpd_latency_ms = (_time.perf_counter() - t1) * 1000.0
                           if rm.status_code == 200 and len(rm.content) > 200:
                               mpd_ok = True
