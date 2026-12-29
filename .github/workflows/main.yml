@@ -39,7 +39,7 @@ jobs:
             sudo apt install gh -y
           )
 
-      - name: Extract BPK folder from secret
+      - name: Extract jiotv_github folder from secret
         env:
           JIO_FOLDER_B64: ${{ secrets.BPK }}
         run: |
@@ -73,10 +73,10 @@ jobs:
               print(f"[{label}] Running bpk.py via {proxy}")
               os.environ["HTTP_PROXY"] = proxy
               os.environ["HTTPS_PROXY"] = proxy
-              os.chdir("BPK")
+              os.chdir("jiotv_github")
               rc = os.system("python -u bpk.py")
               os.chdir("..")
-              if rc == 0 and Path("BPK/playlist.m3u").exists() and Path("BPK/playlist.m3u").stat().st_size > 0:
+              if rc == 0 and Path("jiotv_github/playlist.m3u").exists() and Path("jiotv_github/playlist.m3u").stat().st_size > 0:
                   Path("last_working_proxy.txt").write_text(proxy + "\n")
                   print(f"✅ Success with {proxy}")
                   return True
@@ -321,7 +321,7 @@ jobs:
 
           asyncio.run(main())
           '
-          test -s BPK/playlist.m3u
+          test -s jiotv_github/playlist.m3u
 
       - name: Update session secret with new refreshToken
         if: success()
@@ -332,14 +332,14 @@ jobs:
           import base64, io, json, zipfile
           from pathlib import Path
 
-          s = json.loads(Path("BPK/jio_session.json").read_text())
+          s = json.loads(Path("jiotv_github/jio_session.json").read_text())
           print("New refreshToken:", (s.get("refreshToken") or "")[:20] + "...")
           buf = io.BytesIO()
           with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
               for fname in ("bpk.py", "jio_session.json", "device.wvd"):
-                  p = Path("BPK") / fname
+                  p = Path("jiotv_github") / fname
                   if p.exists():
-                      zf.write(p, arcname=f"BPK/{fname}")
+                      zf.write(p, arcname=f"jiotv_github/{fname}")
           Path("new_b64.txt").write_text(base64.b64encode(buf.getvalue()).decode())
           '
           gh secret set BPK --body "$(cat new_b64.txt)"
@@ -349,7 +349,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add BPK/playlist.m3u last_working_proxy.txt 2>/dev/null || true
+          git add jiotv_github/playlist.m3u last_working_proxy.txt 2>/dev/null || true
           if git diff --staged --quiet; then
             echo "No changes"
           else
