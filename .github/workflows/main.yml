@@ -52,7 +52,7 @@ jobs:
           print("Extracted:", os.listdir("."))
           '
 
-      - name: Loop until valid IN proxy works & run bpk.py
+      - name: Loop until fast IN proxy works & run bpk.py
         env:
           REQUESTS_CA_BUNDLE: ""
           CURL_CA_BUNDLE: ""
@@ -60,8 +60,8 @@ jobs:
           INDIAN_PROXY: ${{ secrets.INDIAN_PROXY }}
           MAX_LOOP_MINUTES: "75"
           RETRY_SLEEP_SECONDS: "30"
-          MAX_TCP_MS: "2000"
-          MAX_GETURL_MS: "2000"
+          MAX_TCP_MS: "1000"
+          MAX_GETURL_MS: "1000"
         run: |
           python -u -c '
           import asyncio, ipaddress, os, re, time
@@ -71,17 +71,24 @@ jobs:
           os.environ["NO_PROXY"] = "github.com,raw.githubusercontent.com,objects.githubusercontent.com,localhost,127.0.0.1"
           os.environ["no_proxy"] = os.environ["NO_PROXY"]
 
-          MAX_TCP_MS = float(os.environ.get("MAX_TCP_MS", "2000"))
-          MAX_GETURL_MS = float(os.environ.get("MAX_GETURL_MS", "2000"))
-          TCP_CONNECT_TIMEOUT = 2.5
+          MAX_TCP_MS = float(os.environ.get("MAX_TCP_MS", "1000"))
+          MAX_GETURL_MS = float(os.environ.get("MAX_GETURL_MS", "1000"))
+          TCP_CONNECT_TIMEOUT = 1.5
+
+          # Clear cache-first — har run te naya fast proxy scan
+          if Path("last_working_proxy.txt").exists():
+              Path("last_working_proxy.txt").unlink()
+              print("[cache] cleared — scanning fresh fast proxy")
 
           def try_jio_with_proxy(proxy: str, label: str) -> bool:
-              print(f"[{label}] Testing proxy {proxy} with 1 channel (143)...")
+              print(f"[{label}] Testing proxy {proxy} with 1 channel (143) — geturl + MPD...")
               os.environ["HTTP_PROXY"] = proxy
               os.environ["HTTPS_PROXY"] = proxy
               os.chdir("jiotv_github")
               test_ok = False
               latency_ms = 9999.0
+              mpd_ok = False
+              mpd_latency_ms = 9999.0
               try:
                   import json as _json, base64 as _b64, requests as _req, time as _time
                   s = _json.loads(Path("jio_session.json").read_text())
@@ -109,26 +116,45 @@ jobs:
                   t0 = _time.perf_counter()
                   r = _req.post(
                       "https://jiotvapi.media.jio.com/playback/apis/v1/geturl?langId=6",
-                      headers=H, data="stream_type=Live&channel_id=143", timeout=15,
+                      headers=H, data="stream_type=Live&channel_id=143", timeout=10,
                   )
                   latency_ms = (_time.perf_counter() - t0) * 1000.0
+                  mpd_url = ""
                   if r.status_code == 200:
                       j = r.json()
-                      if str(j.get("code")) == "200" and (j.get("mpd") or {}).get("result"):
-                          test_ok = True
-                          print(f"✅ Proxy {proxy} passed 1-channel test (143) — latency {latency_ms:.0f}ms")
+                      if str(j.get("code")) == "200":
+                          mpd_url = (j.get("mpd") or {}).get("result") or ""
+                          if mpd_url:
+                              test_ok = True
+                              print(f"✅ Proxy {proxy} passed geturl test (143) — latency {latency_ms:.0f}ms")
                   if not test_ok:
-                      print(f"❌ Proxy {proxy} failed 1-channel test (HTTP {r.status_code}, {latency_ms:.0f}ms)")
+                      print(f"❌ Proxy {proxy} failed geturl test (HTTP {r.status_code}, {latency_ms:.0f}ms)")
+                  if test_ok and mpd_url:
+                      try:
+                          t1 = _time.perf_counter()
+                          rm = _req.get(mpd_url, headers={"User-Agent": "plaYtv/7.1.0 (Linux;Android 16) ExoPlayerLib/2.11.7"}, timeout=10)
+                          mpd_latency_ms = (_time.perf_counter() - t1) * 1000.0
+                          if rm.status_code == 200 and len(rm.content) > 200:
+                              mpd_ok = True
+                              print(f"✅ Proxy {proxy} passed MPD CDN test — latency {mpd_latency_ms:.0f}ms")
+                          else:
+                              print(f"❌ Proxy {proxy} failed MPD CDN test (HTTP {rm.status_code}, {mpd_latency_ms:.0f}ms)")
+                      except Exception as e:
+                          print(f"❌ Proxy {proxy} MPD CDN exception: {type(e).__name__}")
               except Exception as e:
                   print(f"❌ Proxy {proxy} test exception: {type(e).__name__}")
-              if not test_ok:
+              if not test_ok or not mpd_ok:
                   os.chdir("..")
                   return False
               if latency_ms > MAX_GETURL_MS:
-                  print(f"⚠️ Proxy {proxy} latency {latency_ms:.0f}ms > {MAX_GETURL_MS:.0f}ms — skipping")
+                  print(f"⚠️ Proxy {proxy} geturl latency {latency_ms:.0f}ms > {MAX_GETURL_MS:.0f}ms — skipping")
                   os.chdir("..")
                   return False
-              print(f"[{label}] Full run via {proxy} (latency {latency_ms:.0f}ms)")
+              if mpd_latency_ms > MAX_GETURL_MS:
+                  print(f"⚠️ Proxy {proxy} MPD latency {mpd_latency_ms:.0f}ms > {MAX_GETURL_MS:.0f}ms — skipping")
+                  os.chdir("..")
+                  return False
+              print(f"[{label}] Full run via {proxy} (geturl {latency_ms:.0f}ms, MPD {mpd_latency_ms:.0f}ms)")
               rc = os.system("python -u bpk.py")
               os.chdir("..")
               if rc == 0 and Path("jiotv_github/playlist.m3u").exists() and Path("jiotv_github/playlist.m3u").stat().st_size > 0:
@@ -140,11 +166,6 @@ jobs:
 
           private_proxy = (os.environ.get("INDIAN_PROXY") or "").strip()
           if private_proxy and try_jio_with_proxy(private_proxy, "secret"):
-              raise SystemExit(0)
-
-          cached_file = Path("last_working_proxy.txt")
-          cached_proxy = cached_file.read_text().strip() if cached_file.exists() else ""
-          if cached_proxy and try_jio_with_proxy(cached_proxy, "cache-first"):
               raise SystemExit(0)
 
           IN_PRIORITY_SOURCES = [
@@ -235,13 +256,14 @@ jobs:
                       except Exception:
                           pass
                       ms = (time.perf_counter() - t0) * 1000.0
-                      alive.append((ms, ip, port))
+                      if ms <= MAX_TCP_MS:
+                          alive.append((ms, ip, port))
                   except Exception:
                       pass
 
           async def check_geo(session, proxy, stats):
               try:
-                  async with session.get(GEO_HTTP_URL, proxy=proxy, timeout=aiohttp.ClientTimeout(total=5.0)) as gr:
+                  async with session.get(GEO_HTTP_URL, proxy=proxy, timeout=aiohttp.ClientTimeout(total=4.0)) as gr:
                       if gr.status == 429:
                           stats["geo_429"] += 1
                       elif gr.status == 200:
@@ -259,7 +281,7 @@ jobs:
                   stats["last_exc"] = type(e).__name__
 
               try:
-                  async with session.get(GEO_HTTPS_URL, proxy=proxy, ssl=False, timeout=aiohttp.ClientTimeout(total=5.0)) as br:
+                  async with session.get(GEO_HTTPS_URL, proxy=proxy, ssl=False, timeout=aiohttp.ClientTimeout(total=4.0)) as br:
                       if br.status == 200:
                           b = await br.json(content_type=None)
                           if b.get("country_code") == "IN":
@@ -277,7 +299,7 @@ jobs:
                       AUTH_PROBE_URL,
                       proxy=proxy,
                       ssl=False,
-                      timeout=aiohttp.ClientTimeout(total=4.0),
+                      timeout=aiohttp.ClientTimeout(total=3.0),
                   ) as r:
                       if r.status in (407, 426, 502, 503, 504):
                           stats[f"http_{r.status}"] = stats.get(f"http_{r.status}", 0) + 1
@@ -317,8 +339,7 @@ jobs:
                   tsem = asyncio.Semaphore(500)
                   await asyncio.gather(*(tcp_probe(tsem, ip, port, alive) for ip, port in list(pool)[:5000]))
                   alive.sort(key=lambda x: x[0])
-                  fast = sum(1 for ms,_,_ in alive if ms <= MAX_TCP_MS)
-                  print(f"[cycle#{cycle}][tcp] {len(alive)} open ports in {time.perf_counter()-t0:.2f}s (fast<={MAX_TCP_MS:.0f}ms: {fast})")
+                  print(f"[cycle#{cycle}][tcp] {len(alive)} fast ports (<={MAX_TCP_MS:.0f}ms) in {time.perf_counter()-t0:.2f}s")
 
                   verified, geo_only = [], []
                   stats = {
@@ -371,12 +392,8 @@ jobs:
                   wait_for = min(sleep_sec, max(0.0, deadline - time.monotonic()))
                   if wait_for <= 0:
                       break
-                  print(f"[cycle#{cycle}] no working IN proxy yet; retrying in {wait_for:.0f}s...")
+                  print(f"[cycle#{cycle}] no working fast IN proxy yet; retrying in {wait_for:.0f}s...")
                   await asyncio.sleep(wait_for)
-
-              if cached_proxy and cached_file.exists():
-                  cached_file.unlink(missing_ok=True)
-                  print(f"[cache] removed dead proxy {cached_proxy}")
 
               raise SystemExit(1)
 
