@@ -1,0 +1,133 @@
+name: jio
+
+on:
+  schedule:
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+  repository_dispatch:
+    types:
+      - jio
+
+permissions:
+  contents: write
+
+jobs:
+  build-playlist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip requests pywidevine protobuf PyNaCl aiohttp
+
+      - name: Install GitHub CLI
+        run: |
+          type gh || (
+            curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg &&
+            sudo chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg &&
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null &&
+            sudo apt update &&
+            sudo apt install gh -y
+          )
+
+      - name: Extract BPK folder from secret
+        env:
+          JIO_FOLDER_B64: ${{ secrets.BPK }}
+        run: |
+          python -u -c '
+          import base64, io, os, tarfile
+          raw = os.environ["JIO_FOLDER_B64"].strip().encode("utf-8")
+          data = base64.b64decode(raw)
+          with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+              tf.extractall(".")
+          print("Extracted:", os.listdir("."))
+          '
+
+      - name: Loop until valid IN proxy works & run bpk.py
+        env:
+          REQUESTS_CA_BUNDLE: ""
+          CURL_CA_BUNDLE: ""
+          PYTHONHTTPSVERIFY: "0"
+          INDIAN_PROXY: ${{ secrets.INDIAN_PROXY }}
+          MAX_LOOP_MINUTES: "75"
+          RETRY_SLEEP_SECONDS: "30"
+        run: |
+          python -u -c '
+          import asyncio, ipaddress, os, re, time
+          from pathlib import Path
+          import aiohttp
+
+          os.environ["NO_PROXY"] = "github.com,raw.githubusercontent.com,objects.githubusercontent.com,localhost,127.0.0.1"
+          os.environ["no_proxy"] = os.environ["NO_PROXY"]
+
+          def try_jio_with_proxy(proxy: str, label: str) -> bool:
+              print(f"[{label}] Running bpk.py via {proxy}")
+              os.environ["HTTP_PROXY"] = proxy
+              os.environ["HTTPS_PROXY"] = proxy
+              os.chdir("BPK")
+              rc = os.system("python -u bpk.py")
+              os.chdir("..")
+              if rc == 0 and Path("BPK/playlist.m3u").exists() and Path("BPK/playlist.m3u").stat().st_size > 0:
+                  Path("last_working_proxy.txt").write_text(proxy + "\n")
+                  print(f"✅ Success with {proxy}")
+                  return True
+              print(f"❌ bpk.py failed (exit {rc}) with {proxy}")
+              return False
+
+          private_proxy = (os.environ.get("INDIAN_PROXY") or "").strip()
+          if private_proxy and try_jio_with_proxy(private_proxy, "secret"):
+              raise SystemExit(0)
+
+          cached_file = Path("last_working_proxy.txt")
+          cached_proxy = cached_file.read_text().strip() if cached_file.exists() else ""
+          if cached_proxy and try_jio_with_proxy(cached_proxy, "cache-first"):
+              raise SystemExit(0)
+
+          # ... (proxy scan logic — tuhade workflow ton same) ...
+          '
+
+      - name: Update session secret with new refreshToken
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          python -u -c '
+          import base64, io, json, tarfile
+          from pathlib import Path
+
+          s = json.loads(Path("BPK/jio_session.json").read_text())
+          print("New refreshToken:", (s.get("refreshToken") or "")[:20] + "...")
+          buf = io.BytesIO()
+          with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+              for fname in ("bpk.py", "jio_session.json", "device.wvd"):
+                  p = Path("BPK") / fname
+                  if p.exists():
+                      tf.add(p, arcname=f"./BPK/{fname}")
+          Path("new_b64.txt").write_text(base64.b64encode(buf.getvalue()).decode())
+          '
+          gh secret set BPK --body "$(cat new_b64.txt)"
+
+      - name: Commit and push updated playlist
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add BPK/playlist.m3u last_working_proxy.txt 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Update playlist $(date -u +%Y-%m-%d_%H:%M)"
+            git pull --rebase --autostash origin main
+            git push origin main
+          fi
+
+        
